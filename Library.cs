@@ -2,9 +2,9 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text;
 
-record Pending(Options Settings,string[] Paths);
+record Pending(Options Settings,string[] Paths,DateTime Created=default);
 record Past(double Fraction,double Error,double Seconds);
-sealed class Library:IDisposable {
+sealed partial class Library:IDisposable {
     const string dll="winsqlite3.dll";
     [DllImport(dll)] static extern int sqlite3_open16([MarshalAs(UnmanagedType.LPWStr)]string path,out IntPtr db);
     [DllImport(dll)] static extern int sqlite3_close(IntPtr db);
@@ -48,15 +48,5 @@ sealed class Library:IDisposable {
         return raw==null?default:JsonSerializer.Deserialize<T>(raw);
     }
     public List<T> All<T>(string bucket,int n=int.MaxValue)=>Query("SELECT value FROM records WHERE bucket=? ORDER BY rowid DESC LIMIT ?",bucket,n.ToString()).Select(x=>JsonSerializer.Deserialize<T>(x)).ToList();
-    public static Pending Restore(string output,bool failed){
-        if(!File.Exists(Path.Combine(output,Name)))return null;
-        using var db=new Library(output);
-        var state=db.Get<Pending>("queue",failed?"failedBatch":"latest");
-        if(state==null)return null;
-        var done=db.All<string>("done:"+state.Settings.BatchId).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var errors=db.All<string>("errors:"+state.Settings.BatchId).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var resolved=db.All<string>("resolved:"+state.Settings.BatchId).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return state with{Paths=state.Paths.Where(p=>failed?errors.Contains(p)&&!resolved.Contains(p):!done.Contains(p)&&!errors.Contains(p)).ToArray()};
-    }
     public void Dispose(){if(handle!=IntPtr.Zero){sqlite3_close(handle);handle=IntPtr.Zero;}}
 }

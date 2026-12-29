@@ -26,14 +26,25 @@ static class Resources {
             return GetWindowRect(h,out var r)&&r.X<=screen.Left&&r.Y<=screen.Top&&r.Width>=screen.Right&&r.Height>=screen.Bottom;
         }catch{return false;}
     }
+    [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long idle,out long kernel,out long user);
+    static long lastIdle,lastTotal;
+    static double CpuLoad(){
+        if(!GetSystemTimes(out long idle,out long kernel,out long user))return 0;
+        long now=kernel+user,span=now-lastTotal;
+        double result=lastTotal!=0&&span>0?100*(1-(idle-lastIdle)/(double)span):0;
+        lastIdle=idle;lastTotal=now;return Math.Clamp(result,0,100);
+    }
     public static async Task<(string Text,bool Extra)> Load(){
-        using var p=Process.Start(new ProcessStartInfo("nvidia-smi.exe","-i 0 --query-gpu=utilization.encoder,utilization.gpu,temperature.gpu,power.draw,memory.used,memory.total --format=csv,noheader,nounits"){
+        using var p=Process.Start(new ProcessStartInfo("nvidia-smi.exe","-i 0 --query-gpu=utilization.encoder,utilization.gpu,temperature.gpu,power.draw,memory.used,memory.total,utilization.decoder --format=csv,noheader,nounits"){
             CreateNoWindow=true,UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true});
         var line=p.StandardOutput.ReadToEndAsync();
         using var timeout=new CancellationTokenSource(4500);
         try{await p.WaitForExitAsync(timeout.Token);}catch{if(!p.HasExited)p.Kill();throw;}
-        var a=(await line).Trim().Split(',').Select(s=>double.Parse(s,CultureInfo.InvariantCulture)).ToArray();
-        return ($"NVENC  {a[0]}%     GPU  {a[1]}%     {a[2]:F0} °C     {a[3]:F0} W     显存  {a[4]:F0} / {a[5]:F0} MiB",a[0]<80&&a[1]<80&&a[2]<78&&a[5]-a[4]>2500);
+        var fields=(await line).Trim().Split(',');
+        var a=fields.Take(6).Select(s=>double.Parse(s,CultureInfo.InvariantCulture)).ToArray();
+        double cpu=CpuLoad();
+        double.TryParse(fields.Last(),NumberStyles.Float,CultureInfo.InvariantCulture,out double decoder);
+        return ($"CPU {cpu:F0}%   NVENC {a[0]}%   NVDEC {decoder:F0}%   GPU {a[1]}%   {a[2]:F0} °C   {a[3]:F0} W   显存 {a[4]:F0}/{a[5]:F0} MiB",cpu<85&&decoder<85&&a[0]<80&&a[1]<80&&a[2]<78&&a[5]-a[4]>2500);
     }
 }
 
@@ -46,7 +57,7 @@ class Compare:Form{
     public Compare(Item entry){
         item=entry;Text="同步对比";Font=new Font("Microsoft YaHei UI",10);ClientSize=new(540,122);
         StartPosition=FormStartPosition.CenterParent;FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;
-        offset.Maximum=(decimal)Math.Max(0,entry.Info.Duration-1);offset.Value=offset.Maximum/2;
+        offset.Maximum=(decimal)Math.Max(0,entry.Info.Duration-1);offset.Value=entry.Choice?.Final is {WorstSecond:>0} audit?Math.Clamp((decimal)audit.WorstTime-3,0,offset.Maximum):offset.Maximum/2;
         zoom.Items.AddRange(["全画面","2 倍","4 倍"]);zoom.SelectedIndex=0;
         pos.Items.AddRange(["中心","左上","中上","右上","左中","右中","左下","中下","右下"]);pos.SelectedIndex=0;
         var panel=new FlowLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(12)};

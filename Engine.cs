@@ -5,17 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
-enum Container { Auto, Mp4, Mkv, Original }
-enum Screening { Standard, HighRate, IncludeEfficient }
-record Thresholds(int Vmaf,double Ssim,int Save);
-record Options(string Source, string Output, string Codec, int Limit, int Quality, int Saving, bool Full, Container Format,bool Audio=false,int Workers=1,Screening Policy=Screening.Standard,double Ssim=.98,Dictionary<string,Thresholds> Overrides=null,bool ForceTrial=false,double P5=90,bool Adaptive=true,bool Scenes=false,bool Prioritize=true,string BatchId=null,Advanced Advanced=null);
-record Advanced(int Depth=0,int Strategy=0,bool Fast=true,bool Cuda=true,string Cache="",int CacheGB=12,bool Disk=true,bool Retry=true,bool Sleep=true,bool Tray=true);
-record Audit(double Mean,double P5,double Ssim,double Cambi,double Xpsnr,string Backend,bool Passed,string Notes);
-record Item(string Path,long Bytes,Video Info=null,Decision Choice=null,string State="待处理",string Target="",long Size=0,string Detail="",long SourceTicks=0,long TargetTicks=0);
-record Events(Action<Item> Row,Func<bool> Extra,Action Wait,Action<string,string> Live=null);
-record Video(string Codec,int Width,int Height,double Duration,double Rate,double Fps,string Tracks,bool Safe,bool Hdr,string AudioTracks,string[] AudioArgs,bool TenBit=false);
-record Decision(string Key,int Cq,string Description,double Ratio,string Codec,double Score,double Ssim,Video Info,double[] Starts,int BestQ=0,long Predicted=0,double VideoMbps=0,string Trace="",int Samples=0,double LowScore=0,string Model="",int Mode=0,long Lower=0,long Upper=0,string Confidence="",int Cuts=0,Audit Final=null,double Cost=0,string SceneQ=null);
-partial class Engine(Options opt,Action<string> log,Action<int,int,long> progress,CancellationToken token,ManualResetEventSlim gate,Events events=null)
+partial class Engine(Options opt,Action<string> log,Action<int,int,long> progress,CancellationToken batchToken,ManualResetEventSlim gate,Events events=null)
 {
     readonly Advanced cfg=opt.Advanced??new();
     const long GB=1L<<30;
@@ -23,6 +13,13 @@ partial class Engine(Options opt,Action<string> log,Action<int,int,long> progres
     static string FindTools(){
         string configured=Environment.GetEnvironmentVariable("VIDEOCOMPACT_FFMPEG_DIR");
         if(!string.IsNullOrWhiteSpace(configured)&&Path.IsPathFullyQualified(configured))return configured;
+        try{
+            string config=Path.Combine(AppContext.BaseDirectory,"ffmpeg-dir.txt");
+            if(File.Exists(config)){
+                string path=File.ReadAllText(config).Trim();
+                if(Path.IsPathFullyQualified(path))return path;
+            }
+        }catch(IOException){}catch(UnauthorizedAccessException){}
         return AppContext.BaseDirectory;
     }
     static readonly HashSet<string> formats=new(".mp4 .mkv .avi .mov .m4v .ts .wmv .flv .mpg .mpeg .webm .m2ts .rmvb".Split(' '),StringComparer.OrdinalIgnoreCase);
@@ -66,8 +63,7 @@ partial class Engine(Options opt,Action<string> log,Action<int,int,long> progres
         }
         return last.Values.Select(it=>{
             token.ThrowIfCancellationRequested();
-            if(it.Size<=0||CopyMatches(it))return it;
-            return it with{State="副本异常",Size=0,Choice=null,Detail="副本不存在、不可访问或已变更，请核对文件。"};
+            return Integrity.Inspect(it);
         }).ToList();
     }
     internal static bool CopyMatches(Item it){
@@ -78,32 +74,21 @@ partial class Engine(Options opt,Action<string> log,Action<int,int,long> progres
         }catch(Exception ex)when(ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException){return false;}
     }
     void Report(Item item){
+        if(item.State is "验收未过" or "试压通过" or "已生成" or "失败" or "跳过" or "已验证" or "待复核" or "副本异常" or "原片已变化")
+            db.FinishItem(job,item);
         events?.Row(item);
-        if(item.State is "验收未过" or "试压通过" or "已生成" or "失败" or "跳过" or "已有副本"){
-            if(item.Size>0||db.Get<Item>("history",item.Path) is not {Size:>0} old||!CopyMatches(old))db.Set("history",item.Path,item);
-            if(item.State is "失败" or "验收未过"){
-                db.Set("errors:"+job,item.Path,item.Path);
-                if(Interlocked.Exchange(ref recordedFailure,1)==0)db.Set("queue","failedBatch",batch);
-                db.Set("failedPath",item.Path,job);
-            }else{
-                db.Set("done:"+job,item.Path,item.Path);
-                if(db.Get<string>("failedPath",item.Path) is string previous){
-                    db.Set("resolved:"+previous,item.Path,item.Path);
-                    db.Remove("failedPath",item.Path);
-                }
-            }
-        }
     }
     string[] Codecs=>opt.Codec=="auto"?["av1_nvenc","hevc_nvenc"]:[opt.Codec];
     string root,dest;
     Pending batch;
+    DiskBudget budget;
     long saved;
-    int pass,fail,skip,recordedFailure;
+    int pass,fail,skip;
     static string Num(double n)=>n.ToString("0.######",CultureInfo.InvariantCulture);
     static double Parse(string s)=>double.TryParse(s,NumberStyles.Float,CultureInfo.InvariantCulture,out var n)&&double.IsFinite(n)?n:0;
     static string Normalize(string p)=>Path.TrimEndingDirectorySeparator(Path.GetFullPath(p.Trim()));
     static bool Under(string p,string parent)=> (p+@"\").StartsWith(Path.EndsInDirectorySeparator(parent)?parent:parent+@"\",StringComparison.OrdinalIgnoreCase);
-    void Check(){gate.Wait(token);events?.Wait();gate.Wait(token);}
+    void Check(){gate.Wait(token);events?.Wait();gate.Wait(token);localJob.Value?.Wait();token.ThrowIfCancellationRequested();}
     string Run(string app,string[] args,bool errors=false,string cwd=null)
     {
         token.ThrowIfCancellationRequested();
@@ -270,13 +255,14 @@ partial class Engine(Options opt,Action<string> log,Action<int,int,long> progres
         if(!opt.ForceTrial||opt.Full)foreach(string existing in ExistingPaths()){
             if(File.Exists(existing)){
                 var previous=db.Get<Item>("history",f.FullName);
-                bool known=previous?.Target==existing&&previous.Bytes==f.Length&&previous.SourceTicks==item.SourceTicks&&
-                    previous.TargetTicks!=0&&previous.Choice!=null&&CopyMatches(previous);
-                var size=new FileInfo(existing).Length;
-                if(size==0)throw new InvalidDataException("同名副本为空，请核对后重试。未覆盖文件。");
-                item=item with{Info=Probe(f.FullName),Choice=known?previous.Choice:null};
-                Show("已有副本",existing,size,known?"沿用上次记录，未重新校验":"同名文件缺少匹配记录，未覆盖，需手动核对");
-                Interlocked.Increment(ref skip);
+                Item match=Integrity.SamePath(previous?.Target,existing)?Integrity.Inspect(previous):null;
+                if(match!=null&&Integrity.Counted(match)){
+                    Report(match);Interlocked.Increment(ref skip);
+                }else{
+                    string state=new FileInfo(existing).Length==0?"副本异常":match?.State is "副本异常" or "原片已变化"?match.State:"待复核";
+                    Show(state,existing,0,match?.Detail??"同名文件缺少验收记录，请核对，未覆盖。");
+                    Interlocked.Increment(ref fail);
+                }
                 return;
             }
         }
@@ -287,14 +273,20 @@ partial class Engine(Options opt,Action<string> log,Action<int,int,long> progres
         try{
             var v=Remember("probe",Identity(f)+"|"+opt.Audio,()=>Probe(f.FullName));
             session.Video=v;item=item with{Info=v};Show("试压中");
-            var d=Trial(f,v,key,temp,limits);
+            var d=opt.ForceTrial?null:db.Get<Decision>("decision-v5",key);
+            if(d==null){
+                d=Trial(f,v,key,temp,limits);
+                if(d.Cq>0&&!d.Description.Contains("异常"))db.Set("decision-v5",key,d);
+                else db.Remove("decision-v5",key);
+            }else log("命中相同原片与参数的试压记录，复用候选。");
             if(d.Predicted>0)db.Set("benefit",Identity(f),new Past(1-d.Ratio,0,v.Duration));
             log((d.Cq>0?"试压通过  ":"跳过  ")+d.Description);
             item=item with{Choice=d};
             if(d.Cq==0){Interlocked.Increment(ref skip);Show("跳过",detail:d.Description);return;}
             if(!opt.Full){Interlocked.Increment(ref pass);Show("试压通过",detail:d.Description);return;}
             Check();
-            Space(f.Length+GB);
+            using var allocation=budget.Reserve(checked(f.Length*(opt.Scenes?2:1)+GB),token);
+            using var sourceLock=new FileStream(f.FullName,FileMode.Open,FileAccess.Read,FileShare.Read);
             int attempts=0;
             while(true){
             string part;
@@ -324,9 +316,9 @@ partial class Engine(Options opt,Action<string> log,Action<int,int,long> progres
             if(bytes>f.Length*(1-limits.Save/100d)){session.DropParts();Interlocked.Increment(ref skip);Show("跳过",detail:"完整文件节省不足");log("完整文件节省不足，放弃副本");return;}
             Check();
             var result=Probe(part);
-            if(result.TenBit!=(d.Mode>=10)||result.Codec!=d.Codec.Split('_')[0]||v.Width!=result.Width||v.Height!=result.Height||v.AudioTracks!=result.Tracks||
-               Math.Abs(v.Duration-result.Duration)>.5||Math.Abs(v.Fps-result.Fps)>.1)
+            if(!Integrity.Fits(v,result,d))
                 throw new InvalidDataException("编码、尺寸、时长、帧率或轨道校验失败");
+            CheckChapters(f.FullName,part);
             Show("校验中");log("正在完整解码校验…");
             FF("-i",part,"-map","0:v","-map","0:a?","-f","null","-");
             if(segmented!=null)VerifyScenes(f.FullName,part,v);
@@ -345,14 +337,18 @@ partial class Engine(Options opt,Action<string> log,Action<int,int,long> progres
                 d=d with{Cq=Math.Max(14,d.Cq-Math.Clamp((int)Math.Ceiling(3+(limits.Vmaf-audit.Mean)*1.5),4,8))};
                 log($"成品画质不足，重试 CQ {d.Cq}");Check();Space(f.Length+GB);continue;
             }
+            Show("校验中",detail:"正在记录 SHA-256");
+            item=item with{SourceHash=Integrity.Digest(f.FullName,token,Check),TargetHash=Integrity.Digest(part,token,Check)};
             var currentFile=new FileInfo(f.FullName);
             if(currentFile.Length!=f.Length||currentFile.LastWriteTimeUtc!=f.LastWriteTimeUtc)throw new IOException("原文件有变化");
             token.ThrowIfCancellationRequested();
+            Check();
             if(Conflict()){session.DropParts();return;}
             Directory.CreateDirectory(Path.GetDirectoryName(target));
             File.Move(part,target,overwrite:false);
             Interlocked.Add(ref saved,f.Length-bytes);Interlocked.Increment(ref pass);
             db.Set("errorsize:"+d.Codec,Identity(f),new Past(1-bytes/(double)f.Length,Math.Abs(1-bytes/(double)d.Predicted),v.Duration));
+            db.Set("seed-v5",Family(v,d.Codec,d.Mode>=10?10:0),d.Cq);
             db.Set("speed",Identity(f),new Past(1-bytes/(double)f.Length,0,session.Timer.Elapsed.TotalSeconds));
             Show("已生成",target,bytes,d.Description);
             session.DropParts();
@@ -387,6 +383,7 @@ partial class Engine(Options opt,Action<string> log,Action<int,int,long> progres
         if(!Directory.Exists(root)||!Path.IsPathFullyQualified(opt.Output)||dest.StartsWith(@"\\")||Under(dest,root)||Under(root,dest))
             throw new IOException("请选择存在的源目录和独立的本地输出目录，两者不能互相包含。");
         Directory.CreateDirectory(dest);
+        budget=new DiskBudget(()=>new DriveInfo(Path.GetPathRoot(dest)).AvailableFreeSpace,20*GB);
         using var exclusive=new FileStream(Path.Combine(dest,".compact.lock"),FileMode.OpenOrCreate,FileAccess.Write,FileShare.None);
         using var database=new Library(dest);
         db=database;
@@ -407,27 +404,31 @@ partial class Engine(Options opt,Action<string> log,Action<int,int,long> progres
                 return Hourly(f,prior);
             }).ToList();
         }
-        batch=new Pending(opt with{BatchId=job,ForceTrial=false},files.Select(x=>x.FullName).ToArray());
-        if(!opt.ForceTrial)db.Set("queue","latest",batch);
-        int next=-1,finished=0;
+        if(opt.Front?.Length>0){
+            var front=opt.Front.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            files=files.OrderByDescending(f=>front.Contains(f.FullName)).ToList();
+        }
+        batch=new Pending(opt with{BatchId=job,ForceTrial=false},files.Select(x=>x.FullName).ToArray(),DateTime.Now);
+        if(!opt.ForceTrial)db.StartBatch(batch);
+        int finished=0;
         using var localStop=new CancellationTokenSource();
         Exception fatal=null;
-        void Worker(int slot){
-            while(!localStop.IsCancellationRequested){
-                Check();
-                if(Volatile.Read(ref next)>=files.Count-1)return;
-                if(slot>0&&((events!=null&&!events.Extra())||DiskBusy())){
-                    token.WaitHandle.WaitOne(500);continue;
-                }
-                int idx=Interlocked.Increment(ref next);
-                if(idx>=files.Count)return;
+        void ProcessStage(int idx){
                 var f=files[idx];
+                using var control=new WorkSwitch(batchToken);
+                localJob.Value=control;
+                running[f.FullName]=control;
                 try{
                     if((f.Exists&&(f.Attributes&FileAttributes.ReparsePoint)!=0)||!IsMedia(f.FullName)||!Under(f.FullName,root))throw new IOException("文件不在当前源目录内");
                     f.Refresh();
                     log($"[{idx+1}/{files.Count}] {f.Name}");
-                    if(cfg.Disk&&idx+1<files.Count)Prefetch(files[idx+1]);
+
                     try{ProcessOne(f);}finally{events?.Live?.Invoke(f.FullName,"");}
+                }
+                catch(OperationCanceledException)when(!batchToken.IsCancellationRequested&&control.Token.IsCancellationRequested){
+                    Interlocked.Increment(ref interrupted);
+                    events?.Row(new(f.FullName,f.Exists?f.Length:0,State:"已中断",Detail:"已取消单项。可从未完成队列恢复。"));
+                    log("单项取消  "+f.Name);
                 }
                 catch(DriveNotFoundException e){fatal=e;localStop.Cancel();return;}
                 catch(OperationCanceledException){throw;}
@@ -436,10 +437,10 @@ partial class Engine(Options opt,Action<string> log,Action<int,int,long> progres
                     Report(new(f.FullName,f.Exists?f.Length:0,State:"失败",Detail:e.Message));
                     log(f.Name+"  "+e.Message);
                 }
+                finally{running.TryRemove(f.FullName,out _);localJob.Value=null;}
                 lock(sync)progress(++finished,files.Count,Interlocked.Read(ref saved));
-            }
         }
-        try{Task.WhenAll(Enumerable.Range(0,opt.Workers).Select(slot=>Task.Run(()=>Worker(slot)))).GetAwaiter().GetResult();}finally{Task.WhenAll(warmers).GetAwaiter().GetResult();}
+        RunPipeline(files,ProcessStage,localStop);
         if(fatal!=null)throw fatal;
         token.ThrowIfCancellationRequested();
         log($"{(opt.Full?"已生成":"试压通过")} {pass}   跳过 {skip}   失败 {fail}   副本累计比原片小 {saved/(double)GB:F2} GiB");

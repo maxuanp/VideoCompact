@@ -7,7 +7,8 @@ using System.Text.Json;
 static class Program {
     [STAThread]
     static int Main(string[] args){
-        if(args.Length is 3 or 4 && args[0] is "--test" or "--hevc" or "--cancel" or "--trial" or "--scene" or "--resume-test" or "--ten"){
+        if(args is ["--self-test"])return Regression.Run();
+        if(args.Length is 3 or 4 && args[0] is "--test" or "--hevc" or "--cancel" or "--trial" or "--scene" or "--resume-test" or "--ten" or "--verify"){
             var log=new StringBuilder();
             try{
                 using var cts=new CancellationTokenSource();
@@ -17,7 +18,9 @@ static class Program {
                     if(args[0]=="--resume-test"&&s.StartsWith("场景 2/"))cts.Cancel();
                     if(args[0]=="--cancel" && s.StartsWith("正在编码"))cts.CancelAfter(150);
                 },(i,n,b)=>{},cts.Token,new(true));
-                e.TestGpu();e.Batch();return 0;
+                if(args[0]=="--verify"){e.VerifyCopies(e.Scan());log.AppendLine($"Verified {e.Completed} Failed {e.Failures}");}
+                else{e.TestGpu();e.Batch();}
+                return e.Failures==0?0:1;
             }catch(OperationCanceledException){log.AppendLine("已停止");return 2;
             }catch(Exception e){log.AppendLine(e.ToString());return 1;}
             finally{File.WriteAllText(Path.Combine(AppContext.BaseDirectory,"test.log"),log.ToString());}
@@ -60,9 +63,10 @@ partial class MainWindow:Form {
         b.Anchor=AnchorStyles.Top|AnchorStyles.Right;
     }
     readonly DataTable table=new();
+    readonly BindingSource binding=new();
     readonly Dictionary<string,Item> rows=new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string,DataRow> rowByPath=new(StringComparer.OrdinalIgnoreCase);
-    readonly DataGridView grid=new(){Dock=DockStyle.Fill,AllowUserToAddRows=false,AllowUserToDeleteRows=false,RowHeadersVisible=false,AutoGenerateColumns=true,
+    readonly DataGridView grid=new(){Dock=DockStyle.Fill,ShowCellErrors=false,ShowRowErrors=false,AllowUserToAddRows=false,AllowUserToDeleteRows=false,RowHeadersVisible=false,AutoGenerateColumns=true,
         SelectionMode=DataGridViewSelectionMode.FullRowSelect,MultiSelect=true,BackgroundColor=Color.White,BorderStyle=BorderStyle.None,AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.None};
     readonly TabControl tabs=new();
     readonly TextBox search=new(){PlaceholderText="文件名、编码、分辨率或状态"};
@@ -87,7 +91,7 @@ partial class MainWindow:Form {
     readonly ComboBox policy=new(){DropDownStyle=ComboBoxStyle.DropDownList};
     public MainWindow(){
         SuspendLayout();
-        Text="视频压缩助手  4.0.3    /    NVIDIA NVENC";
+        Text="视频压缩助手  5.0    /    NVIDIA NVENC";
         Font=new Font("Microsoft YaHei UI",9.5f);
         BackColor=Color.FromArgb(242,246,251);ForeColor=Color.FromArgb(30,48,74);
         ClientSize=new Size(1050,766);MinimumSize=new Size(1050,648);StartPosition=FormStartPosition.CenterScreen;
@@ -107,7 +111,7 @@ partial class MainWindow:Form {
         Btn("仅试压",257,226,100,()=>Start(1));
         Btn("生成合格副本",365,226,137,()=>Start(2),true);
         Btn("同步对比",510,226,112,Preview);
-        Btn("检测显卡",630,226,108,()=>Start(0));
+        Btn("测显卡",630,226,78,()=>Start(0));
         pause=Btn("暂停",811,226,102,()=>{
             if(gate.IsSet){gate.Reset();pause.Text="继续";Log("当前步骤结束后暂停");}
             else{gate.Set();pause.Text="暂停";Log("继续处理");}
@@ -121,15 +125,12 @@ partial class MainWindow:Form {
         settings.Add(policy);
         Btn("仅选通过",660,273,113,()=>Pick(true));Btn("导出 Excel",784,273,126,ExportReport);
         Btn("筛选与列",921,273,104,()=>tabs.SelectedIndex=4);
-        Place(summary,24,318,1002,44,true);
-        Place(performance,24,364,1002,26,true);
-        Place(tabs,22,394,1005,267,true);tabs.Anchor|=AnchorStyles.Bottom;
         InitWorkspace();
         var panel=new Panel{AutoScroll=true};
         AddTab("调度与音频",panel);InitTasks();AddTab("运行日志",output);InitExtra();
         void Setting(Control c,int x,int y,int w){c.SetBounds(x,y,w,30);panel.Controls.Add(c);settings.Add(c);}
         void Hint(string t,int x,int y,int w)=>Setting(new Label{Text=t,TextAlign=ContentAlignment.MiddleLeft},x,y,w);
-        concurrency.Items.AddRange(["自动 · 1 至 2 路","固定 1 路","固定 2 路"]);concurrency.SelectedIndex=0;
+        concurrency.Items.AddRange(["均衡 · 自动","静默 · 单路","极速 · 双路"]);concurrency.SelectedIndex=0;
         Setting(concurrency,14,12,173);Setting(audio,211,10,193);
         Hint("仅限单声道或双声道，默认复制原音轨。HDR 和高位深素材自动跳过。",410,10,550);
         Setting(game,14,55,180);Setting(gameNames,209,57,294);
@@ -137,17 +138,18 @@ partial class MainWindow:Form {
         Setting(timed,14,104,112);Setting(from,127,105,159);Setting(end,314,104,110);Setting(until,425,105,159);
         Setting(power,622,104,158);
         Hint("定时仅对本次试压或生成任务生效，请保持程序运行。暂停在检查点生效，定时停止会中断当前文件。",14,151,935);
-        Hint("自动并发会依据显存、温度和负载决定是否启动第二个文件。关机仅适用于无失败且有新副本的任务。",14,188,935);
+        Hint("均衡模式按 CPU、编解码负载、显存和温度调节并发。关机仅适用于无失败且有新副本的任务。",14,188,935);
         settings.AddRange([src,dst,codec,format,limit,quality,saving]);
         Place(detail,24,669,1002,29,true);Place(status,24,702,1002,30,true);Place(bar,24,738,1002,8,true);
         foreach(var c in new Control[]{detail,status,bar})c.Anchor=AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
         detail.Text="扫描列出全部视频，按大小预选前 N 个，0 表示全选。任务只处理已勾选项。";
+        LayoutWorkbench();
         ResumeLayout(true);
         InitTable();
         InitActions();
         src.TextChanged+=(_,_)=>ResetList();
         limit.ValueChanged+=(_,_)=>{if(directoryList&&cancel==null)Preselect();};
-        clock.Tick+=(_,_)=>Tick();Shown+=(_,_)=>{if(Width>Screen.FromControl(this).WorkingArea.Width||Height>Screen.FromControl(this).WorkingArea.Height)WindowState=FormWindowState.Maximized;LoadSettings();clock.Start();Tick();};
+        clock.Tick+=(_,_)=>Tick();Shown+=(_,_)=>{if(Width>Screen.FromControl(this).WorkingArea.Width||Height>Screen.FromControl(this).WorkingArea.Height)WindowState=FormWindowState.Maximized;LoadSettings();Palette();clock.Start();Tick();};
         FormClosing+=(_,e)=>{if(cancel!=null){closing=true;e.Cancel=true;cancel.Cancel();gate.Set();allow.Set();}else {clock.Stop();SaveSettings();}};
     }
     void InitTable(){
@@ -156,7 +158,7 @@ partial class MainWindow:Form {
             table.Columns.Add(s,s is "实时进度" or "可信度" or "参考范围" or "模型" or "NVENC" or "文件" or "状态" or "原因" or "分辨率" or "源编码" or "择优" or "单项设置" or "路径"?typeof(string):typeof(double));
         grid.CellFormatting+=FormatCell;
         // DataTable key comparison folds distinct full-width and half-width file names.
-        grid.DataSource=table;grid.RowTemplate.Height=LogicalToDeviceUnits(29);grid.EnableHeadersVisualStyles=false;
+        binding.DataSource=table;grid.DataSource=binding;grid.RowTemplate.Height=LogicalToDeviceUnits(29);grid.EnableHeadersVisualStyles=false;
         grid.ColumnHeadersDefaultCellStyle.BackColor=Color.FromArgb(228,237,250);
         grid.AlternatingRowsDefaultCellStyle.BackColor=Color.FromArgb(247,250,254);
         grid.GridColor=Color.FromArgb(228,233,241);
@@ -174,31 +176,59 @@ partial class MainWindow:Form {
             Log($"表格错误  行 {e.RowIndex+1} 列 {e.ColumnIndex+1}  {e.Context}  {e.Exception}");
             status.Text="表格更新异常，请核对勾选项。详情见运行日志。";
         };
-        grid.SelectionChanged+=(_,_)=>Describe();
+        grid.SelectionChanged+=(_,_)=>{
+            if(!describing&&IsHandleCreated){
+                describing=true;
+                BeginInvoke(()=>{describing=false;if(!IsDisposed)Describe();});
+            }
+        };
         grid.CellDoubleClick+=(_,e)=>{if(e.RowIndex>=0&&e.ColumnIndex!=0&&cancel==null)Preview();};
-        search.TextChanged+=(_,_)=>ApplyFilter();
+        search.TextChanged+=(_,_)=>{debounce.Stop();debounce.Start();};
     }
-    bool directoryList;
+    bool directoryList,describing,batchLoading;
+    Engine runningEngine;
+    readonly HashSet<string> front=new(StringComparer.OrdinalIgnoreCase);
     void ResetList(){
         grid.CancelEdit();grid.CurrentCell=null;
-        directoryList=false;found=0;overrides.Clear();historyView=false;table.Clear();
-        rows.Clear();rowByPath.Clear();scanned="";inspector.Clear();detail.Text="";
+        front.Clear();restored=null;directoryList=false;found=0;overrides.Clear();historyView=false;table.Clear();
+        totals=new();selectionDirty=true;rows.Clear();rowByPath.Clear();scanned="";inspector.Clear();detail.Text="";
+    }
+    async Task FillList(IEnumerable<Item> entries,CancellationToken token){
+        batchLoading=true;binding.RaiseListChangedEvents=false;table.BeginLoadData();
+        try{
+            int count=0;
+            foreach(var it in entries){
+                token.ThrowIfCancellationRequested();
+                UpdateRow(it);
+                if(++count%2000==0)await Task.Yield();
+            }
+        }catch{ResetList();throw;}
+        finally{
+            table.EndLoadData();batchLoading=false;binding.RaiseListChangedEvents=true;
+            binding.ResetBindings(false);selectionDirty=true;
+        }
     }
     int Preselect(){
         grid.EndEdit();
         int n=limit.Value==0?table.Rows.Count:Math.Min(table.Rows.Count,(int)limit.Value);
         // DataTable retains scan order even when the view is sorted or filtered.
-        table.BeginLoadData();
-        try{for(int i=0;i<table.Rows.Count;i++)table.Rows[i]["选"]=i<n;}
-        finally{table.EndLoadData();}
+        BatchSelection((row,i)=>i<n);
         status.Text=$"已列出全部 {table.Rows.Count} 个视频，按大小预选 {n} 个。预选前 N 设为 0 可全选。";
         return n;
+    }
+    void BatchSelection(Func<DataRow,int,bool> selectRow){
+        binding.RaiseListChangedEvents=false;table.BeginLoadData();
+        try{
+            int i=0;foreach(DataRow row in table.Rows){
+                bool value=selectRow(row,i++);
+                if((bool)row["选"]!=value)row["选"]=value;
+            }
+        }finally{table.EndLoadData();binding.RaiseListChangedEvents=true;binding.ResetBindings(false);selectionDirty=true;}
     }
     void Toggle(bool check){
         grid.EndEdit();
         var list=table.DefaultView.Cast<DataRowView>().Select(v=>v.Row).ToArray();
-        table.BeginLoadData();
-        try{foreach(var row in list)row["选"]=check;}finally{table.EndLoadData();}
+        var visible=list.ToHashSet();BatchSelection((row,_)=>visible.Contains(row)?check:(bool)row["选"]);
     }
     Item Current()=>grid.CurrentRow?.DataBoundItem is DataRowView r&&rows.TryGetValue((string)r["路径"],out var item)?item:null;
     void Describe(){
@@ -218,7 +248,7 @@ partial class MainWindow:Form {
     }
     static string Reason(Item item){
         if(item.State=="验收未过")return "成品画质未通过";
-        if(item.State is "失败" or "副本异常")return item.Detail;
+        if(item.State is "失败" or "副本异常" or "待复核" or "原片已变化")return item.Detail;
         if(item.State!="跳过")return "";
         if(item.Detail.StartsWith("预计节省不足"))return item.Choice?.Ratio>1?"预计体积增加":"预计节省不足";
         if(item.Detail.Contains("画质未达标"))return "画质未达标";
@@ -228,6 +258,8 @@ partial class MainWindow:Form {
         var r=rowByPath.GetValueOrDefault(it.Path);
         var d=it.Choice;var v=it.Info;
         if(r!=null&&it.Bytes==0)it=it with{Bytes=rows[it.Path].Bytes};
+        totals.Adjust(rows.GetValueOrDefault(it.Path),-1);totals.Adjust(it,1);
+        if(r==null||table.DefaultView.RowFilter.Length>0)selectionDirty=true;
         rows[it.Path]=it;
         long predicted=Forecast(it);
         object[] values=[r?["选"]??true,Path.GetFileName(it.Path),it.State,it.State is "试压中" or "编码中"?activeFiles.GetValueOrDefault(it.Path,""):"",
@@ -243,7 +275,7 @@ partial class MainWindow:Form {
             d?.Final?.Ssim is double ss?Math.Round(ss,4):DBNull.Value,d?.Final?.Cambi is double cb?Math.Round(cb,3):DBNull.Value,
             d?.Final?.Xpsnr is double xp?Math.Round(xp,2):DBNull.Value,it.Path];
         if(r==null)rowByPath.Add(it.Path,table.Rows.Add(values));else r.ItemArray=values;
-        if(Current()?.Path==it.Path)Describe();
+        if(!batchLoading&&Current()?.Path==it.Path)Describe();
     }
     void Log(string msg){
         if(output.TextLength>100000){output.Select(0,30000);output.SelectedText="";}
@@ -259,7 +291,7 @@ partial class MainWindow:Form {
         if(next!=reason){reason=next;status.Text=reason==""?"继续任务":reason+"，在检查点等待";Log(status.Text);}
     }
     async void Tick(){
-        Rules();RefreshSummary();
+        Rules();if(!batchLoading)RefreshSummary();
         if(polling)return;
         polling=true;
         try{
@@ -271,12 +303,12 @@ partial class MainWindow:Form {
     async void Start(int mode)=>await Execute(mode);
     async Task Execute(int mode,string only=null){
         if(cancel!=null)return;
-        grid.EndEdit();
-        var opt=OptionsNow(mode==2,only!=null);
+        grid.EndEdit();debounce.Stop();ApplyFilter();
+        var opt=OptionsNow(mode==2,only!=null) with{Front=front.ToArray()};
         if(mode is 1 or 2 or 3 or 4&&!Path.IsPathFullyQualified(opt.Source)){
             status.Text="请先选择源视频目录";return;
         }
-        if(mode is 1 or 2 or 5&&!Path.IsPathFullyQualified(opt.Output)){
+        if(mode is 1 or 2 or 5 or 6&&!Path.IsPathFullyQualified(opt.Output)){
             status.Text="请先选择独立的副本目录";return;
         }
         bool scheduled=mode is 1 or 2;
@@ -288,6 +320,13 @@ partial class MainWindow:Form {
             MessageBox.Show(this,"停止时间应晚于当前时间和开始时间。");return;
         }
         var files=scanned==opt.Source&&scanned!=""?table.AsEnumerable().Where(r=>(bool)r["选"]).Select(r=>new FileInfo((string)r["路径"])).ToList():null;
+        if(mode==6){
+            if(historyView)files=table.DefaultView.Cast<DataRowView>().Where(r=>rows[(string)r["路径"]].Target!="").Select(r=>new FileInfo((string)r["路径"])).ToList();
+            if(files==null||files.Count==0){status.Text="请先扫描并勾选原片，或筛选历史副本。";return;}
+            if(MessageBox.Show(this,$"即将只读核验 {files.Count} 组原片和副本。逐一读取完整文件可能耗时较长，不会执行替换。","替换前检查",MessageBoxButtons.OKCancel)!=DialogResult.OK)return;
+        }
+        if(scheduled&&only==null&&files!=null&&restored?.Settings is Options prior&&prior.Full==opt.Full&&Integrity.SamePath(prior.Output,opt.Output))
+            opt=opt with{BatchId=prior.BatchId};
         if(only!=null)files=[new FileInfo(only)];
         if(mode is 1 or 2 or 4&&files?.Count==0){MessageBox.Show(this,"请勾选任务。");return;}
         if(mode==2){
@@ -301,7 +340,7 @@ partial class MainWindow:Form {
         }
         if(scheduled&&awake.Checked&&SetThreadExecutionState(0x80000001)==0)Log("系统未接受防休眠请求");
         if(scheduled){SaveSettings();processed=0;difference=0;activeFiles.Clear();elapsed.Restart();}
-        cancel=new();gate.Set();allow.Set();stop.Enabled=true;pause.Enabled=mode is 1 or 2 or 3 or 4;
+        cancel=new();gate.Set();allow.Set();stop.Enabled=true;pause.Enabled=mode is 1 or 2 or 3 or 4 or 6;
         var token=cancel.Token;
         var workerMode=concurrency.SelectedIndex;
         settings.ForEach(c=>c.Enabled=false);grid.ReadOnly=true;bar.Value=0;
@@ -318,28 +357,30 @@ partial class MainWindow:Form {
             else if(mode==5){
                 var history=await Task.Run(()=>Engine.History(opt.Output,token));
                 ResetList();ClearFilters();historyView=true;
-                table.BeginLoadData();try{foreach(var it in history)UpdateRow(it);}finally{table.EndLoadData();}
-                var copies=history.Where(it=>it.Size>0).ToList();
-                status.Text=$"历史记录 {history.Count} 个文件  ·  最后记录的副本 {copies.Count} 个  ·  体积差 {copies.Sum(x=>x.Bytes-x.Size)/1073741824d:F2} GiB  ·  原片保留";
+                await FillList(history,token);
+                var copies=history.Where(Integrity.Counted).ToList();
+                status.Text=$"历史记录 {history.Count} 个文件  ·  已验证副本 {copies.Count} 个  ·  体积差 {copies.Sum(x=>x.Bytes-x.Size)/1073741824d:F2} GiB  ·  原片保留";
                 return;
             }else{
                 if(scheduled)await Task.Run(()=>allow.Wait(token));
                 if(mode==3||files==null){
                     files=await Task.Run(engine.Scan);
                     ResetList();found=engine.Scanned;ClearFilters();scanned=opt.Source;
-                    table.BeginLoadData();try{foreach(var f in files)UpdateRow(new(f.FullName,f.Length));}finally{table.EndLoadData();}
+                    await FillList(files.Select(f=>new Item(f.FullName,f.Length)),token);
                     directoryList=true;
                     int selected=Preselect();
                     if(mode!=3)files=files.Take(selected).ToList();
                 }
                 if(mode==4)await Task.Run(()=>engine.Inspect(files));
-                if(scheduled)await Task.Run(()=>engine.Batch(files));
-                if(mode!=3)status.Text=
-                    $"本次 {files.Count} 项   成功 {engine.Completed}   跳过 {files.Count-engine.Completed-engine.Failures}   失败 {engine.Failures}   体积差 {engine.Saved/1073741824d:F2} GiB   原片保留";
+                if(mode==6)await Task.Run(()=>engine.VerifyCopies(files));
+                if(scheduled){runningEngine=engine;await Task.Run(()=>engine.Batch(files));}
+                if(mode==6)status.Text=$"替换前检查  通过 {engine.Completed} 项    需处理 {engine.Failures} 项    未修改原片";
+                else if(mode!=3)status.Text=
+                    $"本次 {files.Count} 项   成功 {engine.Completed}   跳过 {files.Count-engine.Completed-engine.Failures-engine.Interrupted}   取消 {engine.Interrupted}   失败 {engine.Failures}   体积差 {engine.Saved/1073741824d:F2} GiB   原片保留";
             }
             bar.Value=100;active=false;
             if(shutdown&&icon.Visible){Show();WindowState=FormWindowState.Normal;icon.Visible=false;}
-            if(shutdown&&engine.Completed>0&&engine.Failures==0&&!closing){
+            if(shutdown&&engine.Interrupted==0&&engine.Completed>0&&engine.Failures==0&&!closing){
                 pause.Enabled=false;stop.Text="取消关机";
                 for(int t=60;t>0;t--){status.Text=$"将在 {t} 秒后关机，点击右上方「取消关机」可阻止。";await Task.Delay(1000,token);}
                 token.ThrowIfCancellationRequested();
@@ -354,10 +395,12 @@ partial class MainWindow:Form {
                 foreach(var it in rows.Values.Where(i=>i.State is "分析中" or "试压中" or "编码中" or "校验中" or "成品验收").ToArray())
                     UpdateRow(it with{State="已中断",Detail="未完成，可重新开始。"});
             }
-            active=false;allow.Set();cancel.Dispose();cancel=null;settings.ForEach(c=>c.Enabled=true);
+            runningEngine=null;active=false;allow.Set();cancel.Dispose();cancel=null;settings.ForEach(c=>c.Enabled=true);
             grid.ReadOnly=false;foreach(DataGridViewColumn col in grid.Columns)col.ReadOnly=col.Index!=0;
             grid.ReadOnly=historyView;
             stop.Enabled=pause.Enabled=false;pause.Text="暂停";stop.Text="停止";power.Checked=false;
+            if(scheduled&&!closing&&icon.Visible)
+                icon.ShowBalloonTip(5000,"视频压缩助手",status.Text,ToolTipIcon.Info);
             if(scheduled){SetThreadExecutionState(0x80000000);elapsed.Stop();activeFiles.Clear();}
             eta="";RefreshSummary();if(closing)Close();
         }

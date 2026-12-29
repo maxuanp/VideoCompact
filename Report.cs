@@ -43,7 +43,7 @@ partial class MainWindow{
             End();
         }
         string[] fields=table.Columns.Cast<DataColumn>().Select(c=>c.ColumnName).ToArray();
-        string[] extra=["副本路径","处理详情","编码 CQ","成品评分后端","复核备注"];
+        string[] extra=["副本路径","处理详情","编码 CQ","成品评分后端","复核备注","最差一秒 VMAF","位置 秒","低于目标帧 %","可计入差额"];
         bool Size(string f)=>f is "原片" or "预计副本" or "预计变化" or "实际副本" or "实际变化";
         Begin("worksheet");Begin("sheetViews");Begin("sheetView");Attr("workbookViewId","0");Begin("pane");Attr("xSplit","2");Attr("ySplit","1");Attr("topLeftCell","C2");Attr("activePane","bottomRight");Attr("state","frozen");End();End();End();
         Begin("cols");int i=0;
@@ -57,7 +57,10 @@ partial class MainWindow{
             Begin("row");
             foreach(var f in fields)Cell(f=="XPSNR Y"&&r[f] is double xps&&xps>=999?"∞":Size(f)&&r[f] is double n?Math.Round(n/1e6,3):f=="选"?((bool)r[f]?"是":"否"):r[f]);
             var it=rows[(string)r["路径"]];var d=it.Choice;
-            Cell(it.Target);Cell(it.Detail);Cell(d?.Final==null?null:d.SceneQ!=null?d.SceneQ:(double)d.Cq);Cell(d?.Final?.Backend);Cell(d?.Final?.Notes);End();
+            Cell(it.Target);Cell(it.Detail);Cell(d?.Final==null?null:d.SceneQ!=null?d.SceneQ:(double)d.Cq);Cell(d?.Final?.Backend);Cell(d?.Final?.Notes);
+            var audit=d?.Final;
+            Cell(audit?.WorstSecond);Cell(audit?.WorstTime);Cell(audit?.LowPercent);
+            Cell(Integrity.Counted(it)?"是":"否");End();
         }
         End();Begin("autoFilter");Attr("ref",$"A1:A{(char)('A'+i-27)}{table.DefaultView.Count+1}");End();End();
     }

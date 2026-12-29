@@ -14,17 +14,17 @@ partial class MainWindow{
     readonly RichTextBox inspector=new(){Dock=DockStyle.Fill,BackColor=Color.White,BorderStyle=BorderStyle.None,ReadOnly=true,DetectUrls=false};
     readonly SplitContainer split=new(){Dock=DockStyle.Fill,FixedPanel=FixedPanel.Panel2,SplitterWidth=6};
     readonly CheckedListBox columns=new(){CheckOnClick=true,IntegralHeight=false};
-    readonly NotifyIcon icon=new(){Icon=SystemIcons.Application,Text="视频压缩助手 4.0.3"};
+    readonly NotifyIcon icon=new(){Icon=SystemIcons.Application,Text="视频压缩助手 5.0"};
     readonly NumericUpDown minMB=Number(),maxMB=Number(),gain=Number(),minScore=Number(100);
     readonly HashSet<string> basic=["选","文件","状态","实时进度","原片","预计副本","预计变化","VMAF","实际副本","成品分"];
     bool arranging;
     [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
     static NumericUpDown Number(int max=10000000)=>new(){Maximum=max};
     Advanced CurrentAdvanced()=>new(bits.SelectedIndex,strategy.SelectedIndex,quick.Checked,cuda.Checked,cacheDir.Text.Trim(),
-        (int)cacheLimit.Value,disks.Checked,retry.Checked,awake.Checked,tray.Checked);
+        (int)cacheLimit.Value,disks.Checked,retry.Checked,awake.Checked,tray.Checked,decode.Checked);
     void AdvancedSettings(Advanced a){
         if(a==null)return;
-        bits.SelectedIndex=a.Depth;strategy.SelectedIndex=a.Strategy;quick.Checked=a.Fast;cuda.Checked=a.Cuda;
+        decode.Checked=a.HardwareDecode;bits.SelectedIndex=a.Depth;strategy.SelectedIndex=a.Strategy;quick.Checked=a.Fast;cuda.Checked=a.Cuda;
         cacheDir.Text=a.Cache;cacheLimit.Value=a.CacheGB;disks.Checked=a.Disk;retry.Checked=a.Retry;awake.Checked=a.Sleep;tray.Checked=a.Tray;
     }
     void InitWorkspace(){
@@ -101,7 +101,7 @@ partial class MainWindow{
         var state=grid.Rows[e.RowIndex].Cells["状态"].Value?.ToString();
         string s=e.Value?.ToString()??"";
         var match=Regex.Match(s,@"(\d+[.,]?\d*)\s*%");
-        double pct=state is "已生成" or "已有副本" or "试压通过"?100:0;
+        double pct=state is "已生成" or "已验证" or "试压通过"?100:0;
         if(match.Success&&double.TryParse(match.Groups[1].Value,out var n))pct=n;
         if(pct>0){
             using var brush=new SolidBrush(Color.FromArgb(182,228,210));
@@ -119,16 +119,20 @@ partial class MainWindow{
         if(maxMB.Value>0)terms.Add($"[原片]<={maxMB.Value*1000000}");
         if(gain.Value>0)terms.Add($"[预计变化]>={gain.Value*1000000}");
         if(minScore.Value>0)terms.Add($"[VMAF]>={minScore.Value}");
+        string state=scopeFilter.SelectedIndex switch{
+            1=>"[状态] NOT IN ('已验证','已生成','跳过','试压通过')",2=>"[状态]='试压通过'",3=>"[状态] IN ('已验证','已生成')",
+            4=>"[状态] IN ('失败','待复核','副本异常','原片已变化','验收未过')",5=>"[状态]='跳过'",6=>"[选]=true",_=>""
+        };
+        if(state.Length>0)terms.Add(state);
+        selectionDirty=true;
         table.DefaultView.RowFilter=string.Join(" AND ",terms);
     }
-    void ClearFilters(){minMB.Value=maxMB.Value=gain.Value=minScore.Value=0;search.Clear();ApplyFilter();}
+    void ClearFilters(){scopeFilter.SelectedIndex=0;minMB.Value=maxMB.Value=gain.Value=minScore.Value=0;search.Clear();ApplyFilter();}
     void Pick(bool passed){
         if(historyView)return;
         ApplyFilter();
         var visible=table.DefaultView.Cast<DataRowView>().Select(r=>r.Row).ToHashSet();
-        table.BeginLoadData();
-        try{foreach(DataRow row in table.Rows)row["选"]=visible.Contains(row)&&(passed?(string)row["状态"]=="试压通过":row["预计变化"] is double n&&n>0&&n>=1e6*(double)gain.Value);}
-        finally{table.EndLoadData();}
+        BatchSelection((row,_)=>visible.Contains(row)&&(passed?(string)row["状态"]=="试压通过":row["预计变化"] is double n&&n>0&&n>=1e6*(double)gain.Value));
         tabs.SelectedIndex=0;
     }
     void InspectItem(Item it){
@@ -139,6 +143,7 @@ partial class MainWindow{
             lines.Add($"\n试压   {d.Codec.Split('_')[0]}   CQ {d.BestQ}\n{Engine.ModeName(d.Mode)}\n预计 {SizeText(d.Predicted)}   {Delta(it.Bytes-d.Predicted)}\nVMAF {d.Score:F2}   P5 {d.LowScore:F2}\nSSIM {d.Ssim:F4}");
             if(a!=null)lines.Add($"\n成品抽检   {(a.Passed?"达标":"未达标")}   CQ {d.SceneQ??d.Cq.ToString()}\nVMAF {a.Mean:F2}   P5 {a.P5:F2}\nSSIM {a.Ssim:F4}\nCAMBI Δ {a.Cambi:F2}\nXPSNR-Y {Engine.DbText(a.Xpsnr)}");
         }
+        if(a?.WorstSecond>0)lines.Add($"\n最差一秒  {a.WorstSecond:F2}   {TimeSpan.FromSeconds(a.WorstTime):hh\\:mm\\:ss}\n低于目标帧占比  {a.LowPercent:F1}%");
         if(it.Size>0)lines.Add($"\n副本 {SizeText(it.Size)}   {Delta(it.Bytes-it.Size)}");
         if(a!=null&&a.Notes.Contains("提示"))lines.Add("注意色带和亮度失真，建议目视复核。");
         if(it.Detail!="")lines.Add("\n"+it.Detail);
@@ -169,7 +174,7 @@ partial class MainWindow{
             });
             if(list.Length==0)throw new IOException("没有找到支持的视频。");
             src.Text=common;ResetList();ClearFilters();scanned=common;found=list.Length;
-            table.BeginLoadData();try{foreach(var f in list)UpdateRow(new(f.FullName,f.Length));}finally{table.EndLoadData();}
+            await FillList(list.Select(f=>new Item(f.FullName,f.Length)),source.Token);
             grid.ReadOnly=false;foreach(DataGridViewColumn c in grid.Columns)c.ReadOnly=c.Index!=0;
             tabs.SelectedIndex=0;status.Text=$"拖入 {found} 个视频，已全部勾选，直接点击仅试压即可。";
         }catch(Exception ex){status.Text="导入停止  "+ex.Message;}

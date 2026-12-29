@@ -64,15 +64,27 @@ partial class MainWindow{
         ActionButton("载入失败项重试",205,145,181,()=>RestoreQueue(true));
         Note("载入副本目录中保存的任务。核对列表后点「仅试压」或「生成合格副本」。",12,186,954);
     }
+    Pending restored;
     void RestoreQueue(bool failed){
-        var p=Library.Restore(dst.Text.Trim(),failed);
+        var queue=Library.Available(dst.Text.Trim(),failed);
+        var p=queue.FirstOrDefault();
+        if(queue.Count>1){
+            using var dialog=new Form{Text=failed?"选择失败批次":"选择待恢复的批次",Font=Font,StartPosition=FormStartPosition.CenterParent,ClientSize=new Size(780,325)};
+            var list=new ListBox{Dock=DockStyle.Fill,HorizontalScrollbar=true};
+            foreach(var entry in queue)list.Items.Add($"{entry.Created:yyyy-MM-dd HH:mm}    {(entry.Settings.Full?"正式编码":"仅试压")}    {entry.Paths.Length} 项    {entry.Settings.Source}");
+            list.SelectedIndex=0;
+            var load=new Button{Text="载入所选批次",DialogResult=DialogResult.OK,Dock=DockStyle.Bottom,Height=44};
+            dialog.Controls.AddRange([list,load]);dialog.AcceptButton=load;
+            if(dialog.ShowDialog(this)!=DialogResult.OK||list.SelectedIndex<0)return;
+            p=queue[list.SelectedIndex];
+        }
         if(p==null||p.Paths.Length==0){status.Text=failed?"没有待重试的失败项":"没有未完成的任务";return;}
         var o=p.Settings;
         if(!string.Equals(Path.GetFullPath(dst.Text.Trim()),Path.GetFullPath(o.Output),StringComparison.OrdinalIgnoreCase))
             throw new IOException("原任务的副本目录已变化，请选择原目录。");
         src.Text=o.Source;limit.Value=o.Limit;ApplyPlan(o);ResetList();ClearFilters();
         if(o.Overrides!=null)foreach(var e in o.Overrides)overrides[e.Key]=e.Value;
-        scanned=o.Source;found=p.Paths.Length;
+        if(o.Front!=null)front.UnionWith(o.Front);restored=p;scanned=o.Source;found=p.Paths.Length;
         table.BeginLoadData();
         try{foreach(string path in p.Paths){
             var f=new FileInfo(path);UpdateRow(new(path,f.Exists?f.Length:0,State:failed?"待重试":"待恢复"));
@@ -101,7 +113,7 @@ partial class MainWindow{
     void ShowSpeed(){
         foreach(string path in lastActive.Concat(activeFiles.Keys).Distinct().ToArray()){
             var row=rowByPath.GetValueOrDefault(path);
-            if(row!=null)row["实时进度"]=activeFiles.GetValueOrDefault(path,"");
+            if(row!=null)row["实时进度"]=runningEngine?.Running(path)?.Paused==true?"暂停请求已提交":activeFiles.GetValueOrDefault(path,"");
         }
         lastActive.Clear();lastActive.UnionWith(activeFiles.Keys);
         double hours=Math.Max(1,elapsed.Elapsed.TotalSeconds)/3600;

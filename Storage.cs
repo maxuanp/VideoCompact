@@ -18,6 +18,7 @@ partial class Engine{
         if(!cfg.Disk)return null;
         int index=Array.FindIndex(args,x=>x=="-i");
         if(index<0||index+1==args.Length||!Path.IsPathFullyQualified(args[index+1]))return null;
+        if(root==null||!Under(args[index+1],root))return null;
         var drive=Path.GetPathRoot(args[index+1]);
         var gate=disks.GetOrAdd(drive,_=>new SemaphoreSlim(1));
         var start=Environment.TickCount64;
@@ -55,6 +56,7 @@ partial class Engine{
         public Stopwatch Timer=Stopwatch.StartNew();
         readonly Dictionary<string,string> local=[];
         long used;
+        bool software;
         public SampleSession(Engine engine,FileInfo f){
             owner=engine;input=f.FullName;
             if(engine.cfg.CacheGB<=0)return;
@@ -76,7 +78,13 @@ partial class Engine{
             }
             string file=Path.Combine(location,key+".mkv");
             try{
-                owner.FF([..Original(),"-map","0:v:0","-map_metadata","-1","-an","-c:v","ffv1","-threads","3","-fps_mode","passthrough",file]);
+                void Cache(string[] hw)=>owner.FF([..hw,..Original(),"-map","0:v:0","-map_metadata","-1","-an","-pix_fmt","yuv420p","-c:v","ffv1","-threads","3","-fps_mode","passthrough",file]);
+                if(owner.cfg.HardwareDecode&&!software){
+                    try{Cache(["-hwaccel","cuda","-hwaccel_output_format","nv12","-threads","1"]);owner.Note("NVDEC 样片已解码");}
+                    catch(IOException ex)when(ex is not DriveNotFoundException){
+                        software=true;File.Delete(file);owner.Note("硬解不可用，改用软件解码");Cache([]);
+                    }
+                }else Cache([]);
                 local[key]=file;return ["-i",file];
             }catch(IOException e)when(e is not DriveNotFoundException){
                 owner.Note("无损缓存失败，直接读取原片。"+e.Message);File.Delete(file);return Original();

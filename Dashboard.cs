@@ -46,24 +46,12 @@ partial class MainWindow {
         else if(name=="XPSNR Y")e.Value=Engine.DbText(n);
         else if(name is "预计变化" or "实际变化" or "预计幅度" or "实际幅度"){
             e.Value=Delta(n,name.EndsWith("幅度"));
-            e.CellStyle.ForeColor=n<0?Color.Firebrick:n>0?Color.SeaGreen:Color.Gray;
+            e.CellStyle.ForeColor=n<0?(dark?Color.LightSalmon:Color.Firebrick):n>0?(dark?Color.Aquamarine:Color.SeaGreen):Color.Gray;
         }else return;
         e.FormattingApplied=true;
     }
     void RefreshSummary(){
-        ShowSpeed();
-        int count=0;long original=0,estimate=0,delta=0,actual=0;
-        foreach(var it in rows.Values){
-            original+=it.Bytes;actual+=it.Size;
-            long bytes=Forecast(it);
-            if(bytes<=0||it.Choice.Cq==0||it.State is "跳过" or "失败" or "验收未过")continue;
-            count++;estimate+=bytes;delta+=it.Bytes-bytes;
-        }
-        string free="未知";
-        try{if(Path.IsPathFullyQualified(dst.Text)&&!dst.Text.StartsWith(@"\\"))
-            free=SizeText(new DriveInfo(Path.GetPathRoot(dst.Text)).AvailableFreeSpace);}catch(IOException){}catch(ArgumentException){}catch(UnauthorizedAccessException){}
-        string scope=historyView?"历史":$"扫描 {found} 项";
-        summary.Text=$"{scope}   ·   列表 {rows.Count} 项    原片 {SizeText(original)}     试压通过 {count} 项    预计副本 {SizeText(estimate)}    预计节省 {SizeText(delta)}\n已记录副本 {SizeText(actual)}     输出盘可用 {free}     保留原片时，生成副本会额外占用空间    {eta}";
+        ShowSpeed();UpdateCards();
     }
     string OverrideText(string path)=>overrides.TryGetValue(path,out var t)?$"{t.Vmaf} / {t.Ssim:F3} / {t.Save}%":"默认";
     void SetOne(Item it){
@@ -133,10 +121,23 @@ partial class MainWindow {
         Entry("查看试压详情",i=>ShowInfo(i,true));
         var edit=Entry("单独调整压缩参数",i=>{SetOne(i);return Task.CompletedTask;});
         var retry=Entry("仅重新试压此文件（忽略缓存）",i=>Execute(1,i.Path));
+        var first=Entry("优先处理",i=>{
+            if(!front.Add(i.Path))front.Remove(i.Path);
+            status.Text=$"优先列表 {front.Count} 项，仅对已勾选的任务生效。";return Task.CompletedTask;
+        });
+        var hold=Entry("暂停此项",i=>{runningEngine?.Running(i.Path)?.Toggle();return Task.CompletedTask;});
+        var abort=Entry("取消此项并保留进度",i=>{runningEngine?.Running(i.Path)?.Cancel();return Task.CompletedTask;});
         menu.Opening+=(_,e)=>{
-            var i=Current();e.Cancel=i==null||cancel!=null||grid.PointToClient(Cursor.Position).Y<grid.ColumnHeadersHeight;
+            var i=Current();
+            var control=i==null?null:runningEngine?.Running(i.Path);
+            e.Cancel=i==null||cancel!=null&&control==null||grid.PointToClient(Cursor.Position).Y<grid.ColumnHeadersHeight;
+            if(e.Cancel)return;
+            hold.Visible=abort.Visible=control!=null;
+            hold.Text=control?.Paused==true?"继续此项":"暂停此项（检查点生效）";
+            first.Text=front.Contains(i.Path)?"取消优先":"优先处理";
+            first.Visible=cancel==null&&!historyView;
             open.Enabled=i?.Target?.Length>0;
-            edit.Enabled=retry.Enabled=!historyView;
+            edit.Enabled=retry.Enabled=!historyView&&cancel==null;
         };
     }
 }

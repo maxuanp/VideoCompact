@@ -9,7 +9,7 @@ partial class Engine{
     record Portion(long Video,long All,long Source,double Seconds);
     static readonly long build=new FileInfo(Path.Combine(tools,"ffmpeg.exe")).LastWriteTimeUtc.Ticks;
     static string Identity(FileInfo f)=>JsonSerializer.Serialize(new{v=40,f.FullName,f.Length,f.LastWriteTimeUtc,build});
-    string DecisionKey(FileInfo f,Thresholds l)=>JsonSerializer.Serialize(new{file=Identity(f),opt.Codec,l,opt.Ssim,opt.P5,opt.Audio,opt.Adaptive,opt.Policy,cfg.Depth,cfg.Strategy,cfg.Fast});
+    string DecisionKey(FileInfo f,Thresholds l)=>JsonSerializer.Serialize(new{file=Identity(f),opt.Codec,l,opt.Ssim,opt.P5,opt.Audio,opt.Adaptive,opt.Policy,cfg.Depth,cfg.Strategy,cfg.Fast,cfg.HardwareDecode,cfg.Cuda,backend=cudaTool});
     T Remember<T>(string bucket,string key,Func<T> make) where T:class{
         Check();
         if(!opt.ForceTrial && db.Get<T>(bucket,key) is T cached)return cached;
@@ -25,28 +25,43 @@ partial class Engine{
     };
     internal static string ModeName(int mode)=>new[]{"P6","P6 前瞻","P6 前瞻 AQ","P7 前瞻多遍"}[mode%10]+(mode>=10?" 10bit":" 8bit");
     static string Model(Video v)=>Math.Max(v.Width,v.Height)>=3800&&Math.Min(v.Width,v.Height)>=1600?"vmaf_4k_v0.6.1":"vmaf_v0.6.1";
-    Measurement Measure(FileInfo f,Video v,string temp,string codec,int mode,int q,double start,double len){
-        var id=JsonSerializer.Serialize(new{file=Identity(f),codec,mode,q,start,len,model=Model(v),gpu=cudaTool!=null});
-        return Remember("scores",id,()=>{
-            string clip=Path.Combine(temp,"quality.mkv");
-            var input=current.Value.Read(start,len);
-            try{
-                FF([..input,"-t",Num(len),"-map","0:v:0",..Encode(codec,q,mode),clip]);
-                Check();
-                var r=ComparePair(["-i",clip,..input],v,temp,len,false);
-                return new Measurement(r.Mean,r.Ssim,r.P5,new FileInfo(clip).Length);
-            }finally{File.Delete(clip);}
-        });
-    }
     Point TestPoint(FileInfo f,Video v,string temp,string codec,int mode,int q,double[] starts,double len,Thresholds limits,List<string> trace){
         double mean=100,ssim=1,p5=100,margin=0;long bytes=0;
         events?.Live?.Invoke(f.FullName,$"{codec.Split('_')[0]}  CQ {q}  {ModeName(mode)}");
-        foreach(double t in starts){
-            var m=Measure(f,v,temp,codec,mode,q,t,len);
+        Task<Measurement> pending=null;
+        void Collect(){
+            if(pending==null)return;
+            var task=pending;pending=null;
+            var m=task.GetAwaiter().GetResult();
             mean=Math.Min(mean,m.Score);ssim=Math.Min(ssim,m.Ssim);p5=Math.Min(p5,m.P5);bytes+=m.Bytes;
             margin=Math.Min(mean-limits.Vmaf,Math.Min((ssim-limits.Ssim)*250,p5-opt.P5));
-            if(margin<0)break;
         }
+        try{
+            for(int i=0;i<starts.Length;i++){
+                Check();
+                double start=starts[i];
+                var id=JsonSerializer.Serialize(new{file=Identity(f),codec,mode,q,start,len,model=Model(v),gpu=cudaTool!=null,cfg.HardwareDecode});
+                if(!opt.ForceTrial&&db.Get<Measurement>("scores",id) is Measurement cached){
+                    Collect();if(margin<0)break;
+                    pending=Task.FromResult(cached);continue;
+                }
+                // Only one score file is in use per source. Encode the next sample while scoring.
+                string clip=Path.Combine(temp,"quality"+i+".mkv");
+                var input=current.Value.Read(start,len);
+                try{
+                    FF([..input,"-t",Num(len),"-map","0:v:0",..Encode(codec,q,mode),clip]);
+                    Collect();if(margin<0){File.Delete(clip);break;}
+                    pending=Task.Run(()=>{
+                        try{
+                            var r=ComparePair(["-i",clip,..input],v,temp,len,false);
+                            var m=new Measurement(r.Mean,r.Ssim,r.P5,new FileInfo(clip).Length);
+                            db.Set("scores",id,m);return m;
+                        }finally{File.Delete(clip);}
+                    });
+                }catch{File.Delete(clip);throw;}
+                if(i==0||DiskBusy()){Collect();if(margin<0)break;}
+            }
+        }finally{Collect();}
         trace.Add($"{ModeName(mode)}  CQ {q}   VMAF {mean:F2}   P5 {p5:F2}   SSIM {ssim:F4}   {(margin>=0?"达标":"未达标")}");
         return new(q,mode,mean,ssim,p5,bytes,margin);
     }
@@ -68,6 +83,7 @@ partial class Engine{
         }
         return lo;
     }
+    static string Family(Video v,string codec,int depth)=>$"{v.Codec}|{v.Width}x{v.Height}|{Math.Round(v.Fps)}|{Math.Round(v.Rate/2)}|{codec}|{depth}";
     Decision Optimize(FileInfo f,Video v,string key,string temp,string codec,double[] times,Thresholds limits){
         double len=Math.Min(6,v.Duration/5);
         string name=codec.Split('_')[0];
@@ -76,8 +92,10 @@ partial class Engine{
         List<Point> finalists=[];
         foreach(int depth in cfg.Depth switch{1=>new[]{10},2=>new[]{0,10},_=>new[]{0}}){
             var modes=(opt.Adaptive?new[]{0,1,2,3}:new[]{0}).Select(i=>i+depth).ToList();
-            int seed=codec=="av1_nvenc"?35:27;
-            if(cfg.Fast){
+            string family=Family(v,codec,depth);
+            int seed=opt.ForceTrial?0:db.Get<int>("seed-v5",family);
+            if(seed<14)seed=codec=="av1_nvenc"?35:27;
+            if(cfg.Fast&&modes.Count>1){
                 List<(int mode,double value)> ranked=[];
                 foreach(int m in modes){
                     try{
